@@ -1,9 +1,5 @@
 //+------------------------------------------------------------------+
 //|                                               PropFirmGuard.mqh  |
-//|  Central gatekeeper: every new entry MUST pass through           |
-//|  CheckBeforeEntry() first. Behaviour changes automatically       |
-//|  based on which RuleProfile is active - no other code should     |
-//|  hardcode a loss/target percentage.                              |
 //+------------------------------------------------------------------+
 #property strict
 #include "RuleProfile.mqh"
@@ -36,14 +32,12 @@ public:
    RuleProfile GetProfile() { return m_profile; }
    double RiskPerTradePct() { return m_profile.RiskPerTradePct; }
 
-   //--- call before evaluating any new entry signal
    ENUM_GUARD_RESULT CheckBeforeEntry()
    {
       m_store.RollDayIfNeeded();
       AccountState st = m_store.Get();
       double equity = AccountInfoDouble(ACCOUNT_EQUITY);
 
-      //--- max loss: static floor from challenge-start balance, includes floating PnL
       if(m_profile.EnforceMaxLoss)
       {
          double floor = st.ChallengeStartBalance * (1.0 - m_profile.MaxTotalLossPct / 100.0);
@@ -55,10 +49,11 @@ public:
       }
       if(st.MaxLossBreached) return GUARD_BLOCK_MAX_LOSS;
 
-      //--- daily loss: from day-start balance, includes floating PnL
       if(m_profile.EnforceDailyLoss)
       {
-         double dailyFloor = st.DayStartBalance * (1.0 - m_profile.MaxDailyLossPct / 100.0);
+         // FIX: Use Max of Balance/Equity for Prop Firm standard
+         double dayStartRef = MathMax(st.DayStartBalance, st.DayStartEquity);
+         double dailyFloor  = dayStartRef * (1.0 - m_profile.MaxDailyLossPct / 100.0);
          if(equity <= dailyFloor)
          {
             m_store.SetDailyLossLocked(true);
@@ -67,7 +62,6 @@ public:
       }
       if(st.DailyLossLocked) return GUARD_BLOCK_DAILY_LOSS;
 
-      //--- profit target: stop opening new trades once reached (prevents overtrading past pass)
       if(m_profile.StopOnTargetHit && m_profile.ProfitTargetPct > 0.0)
       {
          double targetAmt = st.ChallengeStartBalance * (m_profile.ProfitTargetPct / 100.0);
@@ -79,24 +73,15 @@ public:
       }
       if(st.TargetHit) return GUARD_BLOCK_TARGET_HIT;
 
-      //--- max trades per day
       if(m_profile.MaxTradesPerDay > 0 && st.TradesToday >= m_profile.MaxTradesPerDay)
          return GUARD_BLOCK_MAX_TRADES;
 
-      //--- circuit breaker: consecutive losses
       if(m_profile.MaxConsecutiveLosses > 0 && st.ConsecutiveLosses >= m_profile.MaxConsecutiveLosses)
          return GUARD_BLOCK_CONSECUTIVE_LOSSES;
 
-      //--- consistency rule (live approximation; FundedNext does the authoritative check)
-      //--- IMPORTANT: st.TotalPhaseProfit already includes any trades closed EARLIER
-      //--- TODAY (RegisterTradeResult adds to it on every close). dayPnl below also
-      //--- reflects today's full realized+floating PnL. Adding them together would
-      //--- double count today's already-closed portion, understating the true
-      //--- consistency share. Use the day-start SNAPSHOT of TotalPhaseProfit (profit
-      //--- from prior days only) as the "other days" baseline instead.
       if(m_profile.EnforceConsistency)
       {
-         double dayPnl = equity - st.DayStartBalance; // today's full contribution, realized+floating
+         double dayPnl = equity - st.DayStartBalance;
          double priorDaysProfit = st.TotalPhaseProfitDayStart;
          double projectedTotal = priorDaysProfit + MathMax(dayPnl, 0.0);
          if(projectedTotal > 0.0)
@@ -110,19 +95,20 @@ public:
       return GUARD_OK;
    }
 
-   //--- soft ramp-down of risk as the account approaches the daily loss limit
-   //--- 1.0 up to 50% of daily room used, linearly down to 0.15 at 90% used
    double GetAdaptiveRiskMultiplier()
    {
       if(!m_profile.EnforceDailyLoss) return 1.0;
-
       AccountState st = m_store.Get();
       double equity     = AccountInfoDouble(ACCOUNT_EQUITY);
-      double dailyFloor = st.DayStartBalance * (1.0 - m_profile.MaxDailyLossPct / 100.0);
-      double totalRoom  = st.DayStartBalance - dailyFloor;
+      
+      // FIX: Proper calculation room logic
+      double dayStartRef = MathMax(st.DayStartBalance, st.DayStartEquity);
+      double dailyFloor  = dayStartRef * (1.0 - m_profile.MaxDailyLossPct / 100.0);
+      double totalRoom   = dayStartRef - dailyFloor;
+      
       if(totalRoom <= 0.0) return 1.0;
 
-      double usedRoom = st.DayStartBalance - equity;
+      double usedRoom = dayStartRef - equity;
       double usedPct  = usedRoom / totalRoom;
 
       if(usedPct < 0.5)  return 1.0;
@@ -130,7 +116,6 @@ public:
       return 1.0 - ((usedPct - 0.5) / 0.4) * 0.85;
    }
 
-   //--- human-readable reason, for logging / chart panel
    string ResultToText(ENUM_GUARD_RESULT r)
    {
       switch(r)
